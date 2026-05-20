@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Bidirectional MCP server sync between Claude Code (~/.claude.json) and Cursor (~/.cursor/mcp.json).
+"""Bidirectional sync between Claude Code and Cursor for:
+  - MCP servers: ~/.claude.json  ↔  ~/.cursor/mcp.json (mcpServers section)
+  - Global rules: ~/.claude/CLAUDE.md  ↔  ~/.cursor/rules/CLAUDE.mdc
 
-Triggered by a launchd WatchPaths agent on either file. The script:
-  1. Loads the mcpServers section from both sides.
-  2. If identical, exits (no-op — this prevents write loops).
-  3. Otherwise, whichever file has the newer mtime wins and is copied to the other.
+Triggered by a launchd WatchPaths agent on any of the watched files. For each
+pair: if contents are identical, no-op (prevents write loops); otherwise the
+file with the newer mtime wins and is copied to the other side.
 """
 import fcntl
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
 
-CLAUDE = Path.home() / ".claude.json"
-CURSOR = Path.home() / ".cursor" / "mcp.json"
-LOCK = Path.home() / ".cache" / "mcp-sync.lock"
+HOME = Path.home()
+CLAUDE_JSON = HOME / ".claude.json"
+CURSOR_JSON = HOME / ".cursor" / "mcp.json"
+CLAUDE_RULES = HOME / ".claude" / "CLAUDE.md"
+CURSOR_RULES = HOME / ".cursor" / "rules" / "CLAUDE.mdc"
+LOCK = HOME / ".cache" / "mcp-sync.lock"
 
 
 def log(msg: str) -> None:
@@ -36,11 +41,79 @@ def canonical(obj: dict) -> str:
     return json.dumps(obj or {}, sort_keys=True)
 
 
-def atomic_write(path: Path, data: dict) -> None:
+def atomic_write_json(path: Path, data: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
     with tmp.open("w") as f:
         json.dump(data, f, indent=2)
     tmp.replace(path)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w") as f:
+        f.write(text)
+    tmp.replace(path)
+
+
+def sync_mcp() -> None:
+    claude_data = load_json(CLAUDE_JSON, {})
+    cursor_data = load_json(CURSOR_JSON, {"mcpServers": {}})
+
+    claude_mcp = claude_data.get("mcpServers", {})
+    cursor_mcp = cursor_data.get("mcpServers", {})
+
+    if canonical(claude_mcp) == canonical(cursor_mcp):
+        return
+
+    claude_mtime = CLAUDE_JSON.stat().st_mtime if CLAUDE_JSON.exists() else 0
+    cursor_mtime = CURSOR_JSON.stat().st_mtime if CURSOR_JSON.exists() else 0
+
+    if claude_mtime >= cursor_mtime:
+        log(f"MCP Claude → Cursor ({len(claude_mcp)} servers)")
+        cursor_data["mcpServers"] = claude_mcp
+        CURSOR_JSON.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(CURSOR_JSON, cursor_data)
+    else:
+        log(f"MCP Cursor → Claude ({len(cursor_mcp)} servers)")
+        claude_data["mcpServers"] = cursor_mcp
+        atomic_write_json(CLAUDE_JSON, claude_data)
+
+
+def sync_rules() -> None:
+    claude_exists = CLAUDE_RULES.exists()
+    cursor_exists = CURSOR_RULES.exists()
+
+    if not claude_exists and not cursor_exists:
+        return
+
+    if claude_exists and not cursor_exists:
+        log(f"Rules Claude → Cursor (seed {CURSOR_RULES})")
+        CURSOR_RULES.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CLAUDE_RULES, CURSOR_RULES)
+        return
+
+    if cursor_exists and not claude_exists:
+        log(f"Rules Cursor → Claude (seed {CLAUDE_RULES})")
+        CLAUDE_RULES.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CURSOR_RULES, CLAUDE_RULES)
+        return
+
+    claude_text = CLAUDE_RULES.read_text()
+    cursor_text = CURSOR_RULES.read_text()
+
+    if claude_text == cursor_text:
+        return
+
+    claude_mtime = CLAUDE_RULES.stat().st_mtime
+    cursor_mtime = CURSOR_RULES.stat().st_mtime
+
+    if claude_mtime >= cursor_mtime:
+        log(f"Rules Claude → Cursor ({len(claude_text)} bytes)")
+        atomic_write_text(CURSOR_RULES, claude_text)
+    else:
+        log(f"Rules Cursor → Claude ({len(cursor_text)} bytes)")
+        atomic_write_text(CLAUDE_RULES, cursor_text)
 
 
 def main() -> None:
@@ -52,27 +125,8 @@ def main() -> None:
         log("another sync in progress, skipping")
         return
 
-    claude_data = load_json(CLAUDE, {})
-    cursor_data = load_json(CURSOR, {"mcpServers": {}})
-
-    claude_mcp = claude_data.get("mcpServers", {})
-    cursor_mcp = cursor_data.get("mcpServers", {})
-
-    if canonical(claude_mcp) == canonical(cursor_mcp):
-        return
-
-    claude_mtime = CLAUDE.stat().st_mtime if CLAUDE.exists() else 0
-    cursor_mtime = CURSOR.stat().st_mtime if CURSOR.exists() else 0
-
-    if claude_mtime >= cursor_mtime:
-        log(f"Claude → Cursor ({len(claude_mcp)} servers)")
-        cursor_data["mcpServers"] = claude_mcp
-        CURSOR.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(CURSOR, cursor_data)
-    else:
-        log(f"Cursor → Claude ({len(cursor_mcp)} servers)")
-        claude_data["mcpServers"] = cursor_mcp
-        atomic_write(CLAUDE, claude_data)
+    sync_mcp()
+    sync_rules()
 
 
 if __name__ == "__main__":
