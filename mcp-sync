@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Bidirectional MCP server sync between Claude Code (~/.claude.json) and Cursor (~/.cursor/mcp.json).
+
+Triggered by a launchd WatchPaths agent on either file. The script:
+  1. Loads the mcpServers section from both sides.
+  2. If identical, exits (no-op — this prevents write loops).
+  3. Otherwise, whichever file has the newer mtime wins and is copied to the other.
+"""
+import fcntl
+import json
+import sys
+import time
+from pathlib import Path
+
+CLAUDE = Path.home() / ".claude.json"
+CURSOR = Path.home() / ".cursor" / "mcp.json"
+LOCK = Path.home() / ".cache" / "mcp-sync.lock"
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def load_json(path: Path, default: dict) -> dict:
+    if not path.exists():
+        return default
+    try:
+        with path.open() as f:
+            return json.load(f)
+    except json.JSONDecodeError as e:
+        log(f"ERROR: {path} is not valid JSON: {e}")
+        sys.exit(1)
+
+
+def canonical(obj: dict) -> str:
+    return json.dumps(obj or {}, sort_keys=True)
+
+
+def atomic_write(path: Path, data: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w") as f:
+        json.dump(data, f, indent=2)
+    tmp.replace(path)
+
+
+def main() -> None:
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lockfile = LOCK.open("w")
+    try:
+        fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another sync in progress, skipping")
+        return
+
+    claude_data = load_json(CLAUDE, {})
+    cursor_data = load_json(CURSOR, {"mcpServers": {}})
+
+    claude_mcp = claude_data.get("mcpServers", {})
+    cursor_mcp = cursor_data.get("mcpServers", {})
+
+    if canonical(claude_mcp) == canonical(cursor_mcp):
+        return
+
+    claude_mtime = CLAUDE.stat().st_mtime if CLAUDE.exists() else 0
+    cursor_mtime = CURSOR.stat().st_mtime if CURSOR.exists() else 0
+
+    if claude_mtime >= cursor_mtime:
+        log(f"Claude → Cursor ({len(claude_mcp)} servers)")
+        cursor_data["mcpServers"] = claude_mcp
+        CURSOR.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(CURSOR, cursor_data)
+    else:
+        log(f"Cursor → Claude ({len(cursor_mcp)} servers)")
+        claude_data["mcpServers"] = cursor_mcp
+        atomic_write(CLAUDE, claude_data)
+
+
+if __name__ == "__main__":
+    main()
